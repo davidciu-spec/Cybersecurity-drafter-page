@@ -233,12 +233,14 @@
   --popover-shadow: 0 18px 44px rgba(34, 27, 58, 0.16), 0 2px 6px rgba(34, 27, 58, 0.08);
 }
 
-/* Fade colours for a moment while switching themes */
+/* Fade colours for a moment while switching themes. Shadows are left out on
+   purpose: the browser repaints a changing box-shadow on every frame, which is
+   slow when it happens to every element on the page at once. */
 :root.theme-fade,
 :root.theme-fade *,
 :root.theme-fade *::before,
 :root.theme-fade *::after {
-  transition: background-color 0.3s ease, border-color 0.3s ease, color 0.3s ease, box-shadow 0.3s ease !important;
+  transition: background-color 0.3s ease, border-color 0.3s ease, color 0.3s ease !important;
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -443,6 +445,17 @@ html #--drafter-initial-loading-white-screen.is-leaving > div {
   /* A still, centred highlight instead of the sliding one */
   html #--drafter-initial-loading-white-screen::after {
     animation: none;
+  }
+
+  /* No fade or shrink when the site is ready. main.py already removes the
+     screen at once here; this keeps it still if anything else hides it. */
+  html #--drafter-initial-loading-white-screen,
+  html #--drafter-initial-loading-white-screen > div {
+    transition: none;
+  }
+
+  html #--drafter-initial-loading-white-screen.is-leaving > div {
+    transform: none;
   }
 }
 
@@ -803,6 +816,12 @@ button:hover {
 
 button:active {
   transform: translateY(1px);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  button:active {
+    transform: none;
+  }
 }
 
 /* private-tools.js marks a busy check button with aria-disabled rather than
@@ -1298,12 +1317,14 @@ ul.sources a {
     margin-bottom: 6px;
   }
 
+  /* minmax(0, 1fr), not plain 1fr: a plain 1fr column grows to fit its widest
+     content (a long word or URL), which would push the page sideways. */
   .tiles {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
   }
 
   .score-card {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
   }
 }
 
@@ -1356,7 +1377,8 @@ hr.divider {
   padding: 0.4rem 0.7rem 0.4rem 0.45rem;
   background: var(--surface);
   color: var(--text);
-  border: 1px solid var(--border);
+  /* --border-strong, as on the inputs, so the pill's outline is easy to see in every theme */
+  border: 1px solid var(--border-strong);
   border-radius: 999px;
   font-size: 0.92rem;
   font-weight: 600;
@@ -1366,7 +1388,6 @@ hr.divider {
 
 .theme-trigger:hover {
   background: var(--surface-2);
-  border-color: var(--border-strong);
 }
 
 .theme-trigger[aria-expanded="true"] {
@@ -1663,10 +1684,12 @@ hr.divider {
   border-color: var(--border-strong);
 }
 
+/* Wraps onto two lines on a narrow phone instead of overflowing */
 .message-meta {
   display: flex;
+  flex-wrap: wrap;
   justify-content: space-between;
-  gap: 1rem;
+  gap: 0.25rem 1rem;
   padding: 0.7rem 1.5625rem;
   background: var(--surface-2);
   border-bottom: 1px solid var(--border);
@@ -1869,12 +1892,15 @@ ol.steps h3 {
 
 /* ==========================================================================
    Print: dark text on white paper in every theme, without the navigation,
-   theme picker, buttons or shadows. :root[data-theme] outranks the theme
-   blocks above.
+   theme picker, buttons or shadows. Every colour token the themes set is
+   reset here, so no pale dark-theme colour lands on white paper.
+   :root[data-theme] outranks the theme blocks above, and
+   html:not([data-theme]) outranks the light-device fallback near the top.
    ========================================================================== */
 @media print {
   :root,
-  :root[data-theme] {
+  :root[data-theme],
+  html:not([data-theme]) {
     color-scheme: light;
     --bg: #ffffff;
     --surface: #ffffff;
@@ -1886,11 +1912,23 @@ ol.steps h3 {
     --muted: #333333;
     --accent: #064e49;
     --accent-hover: #064e49;
+    --on-accent: #ffffff;
+    --warn: #8a3c00;
+    --warn-text: #5c2800;
+    --danger: #a11b1b;
+    --success: #166534;
+    /* Tinted backgrounds waste ink; the coloured borders carry the meaning */
     --accent-soft: transparent;
+    --warn-soft: transparent;
+    --danger-soft: transparent;
+    --success-soft: transparent;
     --priority-bg: #ffffff;
+    --priority-ring: transparent;
     --glow: transparent;
     --grid-line: transparent;
+    --select-arrow: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23064e49' stroke-width='2.4' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
     --shadow: none;
+    --popover-shadow: none;
   }
 
   .navigation,

@@ -52,8 +52,11 @@ jobs:
         with:
           enable-cache: true
           # There is no lock file, so key the cache on this workflow (which
-          # lists the packages). Without a glob the cache is never refreshed.
-          cache-dependency-glob: ".github/workflows/deploy.yml"
+          # lists the packages) and on the student's requirements.txt.
+          # Without a glob the cache is never refreshed.
+          cache-dependency-glob: |
+            .github/workflows/deploy.yml
+            requirements.txt
 
       - name: Find main Python file
         id: main
@@ -203,7 +206,7 @@ jobs:
           # Drafter v2 assertions execute before start_server during compilation.
           # Surface their SUCCESS/FAILURE lines without running the application a
           # second time or relying on the removed v1 DRAFTER_SKIP mechanism.
-          grep -E 'SUCCESS|FAILURE' "$BUILD_LOG" > _site/dashboard/tests.txt || true
+          grep -E 'SUCCESS|FAILURE|TEST PASSED' "$BUILD_LOG" > _site/dashboard/tests.txt || true
           if [[ ! -s _site/dashboard/tests.txt ]]; then
             echo "No Drafter assertion output was detected during compilation." > _site/dashboard/tests.txt
           fi
@@ -229,6 +232,12 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+
+          # The steps after this one rewrite index.html, so the home page
+          # checks are saved as a script that "Re-verify the home page" runs
+          # again once they are done.
+          cat > "$RUNNER_TEMP/verify-index.sh" <<'SH'
+          set -euo pipefail
           for f in index.html theme.js private-tools.js style.css; do
             [[ -s "_site/$f" ]] || { echo "::error::_site/$f is missing or empty"; exit 1; }
           done
@@ -241,6 +250,15 @@ jobs:
             echo "::error::The prerendered home page is a Drafter error page"
             exit 1
           fi
+          # Every slim runtime zip the page asks for must be published with it.
+          mapfile -t ZIPS < <(grep -oE 'drafter-runtime-[A-Za-z0-9._+-]+\.zip' _site/index.html | sort -u)
+          for zip in "${ZIPS[@]}"; do
+            [[ -s "_site/$zip" ]] || { echo "::error::index.html loads $zip, but _site/$zip is missing or empty"; exit 1; }
+          done
+          echo "index.html checks passed."
+          SH
+          bash "$RUNNER_TEMP/verify-index.sh"
+
           grep -Eq '^(SUCCESS|TEST PASSED)' _site/dashboard/tests.txt \
             || { echo "::error::No test assertions ran during the build"; exit 1; }
 
@@ -252,11 +270,17 @@ jobs:
       # small zip published with the site, and point the loader at it.
       # If the loader's format changes, index.html is left untouched and the
       # site still loads Drafter from PyPI (just more slowly).
+      # The browser also downloads Pillow (an image library, about 1 MB)
+      # because Drafter imports it when it starts. A site that shows no
+      # images never uses it, so this step can put a tiny stand-in for it in
+      # the zip instead (see "Leave out Pillow" below).
       - name: Bundle a slim Drafter runtime
         continue-on-error: true
         shell: bash
         run: |
           set -euo pipefail
+
+          MAIN_FILE="${{ steps.main.outputs.main_file }}"
 
           # Use exactly the Drafter version the generated page asks for.
           VERSION="$(grep -oP 'const url = "drafter==\K[^"]+' _site/index.html || true)"
@@ -265,27 +289,120 @@ jobs:
             exit 0
           fi
 
+          # Bakery has no version in the page, so use the one the tests ran
+          # with, instead of whatever is newest on PyPI by now.
+          BAKERY_VERSION="$("$DIAGNOSTIC_VENV/bin/python" -c 'from importlib.metadata import version; print(version("bakery"))')"
+
           RUNTIME_DIR="$RUNNER_TEMP/drafter-runtime"
           rm -rf "$RUNTIME_DIR"
           uv pip install --quiet --no-deps --target "$RUNTIME_DIR" \
             --python "$DIAGNOSTIC_VENV/bin/python" \
-            "drafter==$VERSION" bakery
+            "drafter==$VERSION" "bakery==$BAKERY_VERSION"
 
-          "$DIAGNOSTIC_VENV/bin/python" - "$RUNTIME_DIR" "$VERSION" <<'PY'
+          # Leave out Pillow. Drafter imports PIL.Image in several of its own
+          # files, but only uses it for pictures, so a stand-in with the same
+          # names is enough for a site that has none. Calling it gives a clear
+          # error instead of a picture.
+          PIL_STUB="$RUNNER_TEMP/pil-stub"
+          rm -rf "$PIL_STUB"
+          mkdir -p "$PIL_STUB/PIL"
+          cat > "$PIL_STUB/PIL/__init__.py" <<'STUB'
+          """Stand-in for Pillow, added by the deployment workflow (deploy.yml).
+
+          This site shows no pictures, so the browser skips downloading Pillow.
+          """
+          STUB
+          cat > "$PIL_STUB/PIL/Image.py" <<'STUB'
+          """Stand-in for PIL.Image: just the names Drafter looks up."""
+
+          IS_STUB = True
+
+
+          class Image:
+              """Drafter checks isinstance(value, Image), which is never true here."""
+
+
+          def _missing(*args, **kwargs):
+              raise ImportError(
+                  "Pillow was left out of this website to make it load faster. "
+                  "To use pictures, remove the Pillow stand-in from deploy.yml."
+              )
+
+
+          open = _missing
+          new = _missing
+          STUB
+
+          # Only use the stand-in if both checks pass. Otherwise keep Pillow:
+          # 1. main.py mentions nothing that works with pictures or files to
+          #    download (looked up in its syntax tree, so comments don't count).
+          # 2. main.py's tests still pass with the stand-in in place of Pillow,
+          #    using the same Drafter and Bakery that go into the zip
+          #    ($RUNTIME_DIR, placed ahead of the course environment's copies).
+          DROP_PILLOW=""
+          if ! "$DIAGNOSTIC_VENV/bin/python" - "$MAIN_FILE" <<'PY'
+          import ast
+          import sys
+
+          # MatPlotLibPlot draws a chart as a picture, so it needs Pillow too.
+          IMAGE_NAMES = {"PIL", "Image", "Picture", "Photo", "Download", "MatPlotLibPlot"}
+          with open(sys.argv[1], encoding="utf-8") as source:
+              tree = ast.parse(source.read())
+          found = set()
+          for node in ast.walk(tree):
+              if isinstance(node, ast.Name):
+                  names = [node.id]
+              elif isinstance(node, ast.Attribute):
+                  names = [node.attr]
+              elif isinstance(node, ast.alias):
+                  names = [node.name.split(".")[0], node.asname]
+              elif isinstance(node, ast.ImportFrom):
+                  names = [(node.module or "").split(".")[0]]
+              elif isinstance(node, ast.Constant) and isinstance(node.value, str):
+                  names = [node.value]  # a type hint written as a string
+              else:
+                  continue
+              found.update(name for name in names if name in IMAGE_NAMES)
+          if found:
+              print("main.py uses " + ", ".join(sorted(found)))
+              raise SystemExit(1)
+          PY
+          then
+            echo "::warning::main.py may use pictures, so Pillow was kept."
+          elif ! PYTHONPATH="$PIL_STUB" "$DIAGNOSTIC_VENV/bin/python" -c \
+              'import PIL.Image, sys; sys.exit(0 if getattr(PIL.Image, "IS_STUB", False) else 1)'; then
+            echo "::warning::The Pillow stand-in could not be tested, so Pillow was kept."
+          elif ! DRAFTER_SKIP=true PYTHONPATH="$PIL_STUB:$RUNTIME_DIR" timeout 300 \
+              "$DIAGNOSTIC_VENV/bin/python" "$MAIN_FILE" > "$RUNNER_TEMP/pil-stub-tests.log" 2>&1 \
+              || ! grep -Eq '^(SUCCESS|TEST PASSED)' "$RUNNER_TEMP/pil-stub-tests.log" \
+              || grep -Eq '^FAILURE( |,|:|$)' "$RUNNER_TEMP/pil-stub-tests.log"; then
+            tail -20 "$RUNNER_TEMP/pil-stub-tests.log"
+            echo "::warning::The tests did not all pass without Pillow, so Pillow was kept."
+          else
+            echo "No pictures in $MAIN_FILE and its tests pass without Pillow: leaving Pillow out."
+            DROP_PILLOW="$PIL_STUB"
+          fi
+
+          "$DIAGNOSTIC_VENV/bin/python" - "$RUNTIME_DIR" "$VERSION" "$RUNNER_TEMP" "$DROP_PILLOW" <<'PY'
           import json
           import re
+          import shutil
           import sys
           import zipfile
           from pathlib import Path
 
-          runtime, version = Path(sys.argv[1]), sys.argv[2]
+          runtime, version, temp = Path(sys.argv[1]), sys.argv[2], Path(sys.argv[3])
+          # The Pillow stand-in's folder, or "" to keep Pillow.
+          pil_stub = Path(sys.argv[4]) if sys.argv[4] else None
           index = Path("_site/index.html")
           html = index.read_text(encoding="utf-8")
 
           # Only the Python code is needed in the browser. Drafter's assets/
           # folder (~32 MB unpacked) is already published under __drafter_assets.
+          # Build the zip outside _site and move it in only after index.html
+          # points at it, so a failure part-way never publishes a stray zip.
           zip_name = f"drafter-runtime-{version}.zip"
-          zip_path = Path("_site") / zip_name
+          zip_path = temp / zip_name
           with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as bundle:
               for path in sorted(runtime.rglob("*")):
                   relative = path.relative_to(runtime)
@@ -296,25 +413,34 @@ jobs:
                   if "__pycache__" in relative.parts or relative.parts[:2] == ("drafter", "assets"):
                       continue
                   bundle.write(path, relative.as_posix())
+              if pil_stub:
+                  for path in sorted((pil_stub / "PIL").glob("*.py")):
+                      bundle.write(path, f"PIL/{path.name}")
 
           # The "./" matters: the loader treats any URL that starts with
           # "drafter" as a PyPI requirement instead of a zip to download.
-          html = html.replace(
-              f'const url = "drafter=={version}";',
-              f'const url = "./{zip_name}";',
-              1,
-          )
+          old_url = f'const url = "drafter=={version}";'
+          if old_url not in html:
+              print("::warning::Drafter loader changed; the slim runtime was not bundled.")
+              raise SystemExit(0)
+          html = html.replace(old_url, f'const url = "./{zip_name}";', 1)
 
           # Bakery is inside the zip now, so don't also install it from PyPI.
-          def drop_bakery(match):
-              packages = [name for name in json.loads(match.group(1)) if name != "bakery"]
+          # The same goes for Pillow when its stand-in is in the zip. (The
+          # preload step below reads this list, so it skips them too.)
+          left_out = {"bakery", "pillow"} if pil_stub else {"bakery"}
+
+          def drop_packages(match):
+              packages = [name for name in json.loads(match.group(1)) if name not in left_out]
               return "systemPackages: " + json.dumps(packages) + ","
 
-          html = re.sub(r"systemPackages: (\[[^\]]*\]),", drop_bakery, html, count=1)
+          html = re.sub(r"systemPackages: (\[[^\]]*\]),", drop_packages, html, count=1)
 
+          published = Path(shutil.move(zip_path, Path("_site") / zip_name))
           index.write_text(html, encoding="utf-8")
-          size_kb = zip_path.stat().st_size // 1024
-          print(f"Bundled Drafter {version} and Bakery for the browser: {size_kb} KB")
+          size_kb = published.stat().st_size // 1024
+          extra = ", with a stand-in for Pillow" if pil_stub else ""
+          print(f"Bundled Drafter {version} and Bakery for the browser{extra}: {size_kb} KB")
           PY
 
       # Speed up the first page load further. Normally the browser only learns
@@ -380,6 +506,185 @@ jobs:
           print("Added preload hints:", *hints, sep="\n  ")
           PY
 
+      # The page's own scripts (theme.js and private-tools.js, added by
+      # BOOT_JS in main.py) and Drafter's script are only found once the
+      # browser has read far into the page. A preload hint at the top of the
+      # page lets the browser start downloading them right away.
+      - name: Preload the site's scripts
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -euo pipefail
+          "$DIAGNOSTIC_VENV/bin/python" - <<'PY'
+          import hashlib
+          import re
+          from pathlib import Path
+
+          index = Path("_site/index.html")
+          html = index.read_text(encoding="utf-8")
+          head = '<meta charset="utf-8" />'
+
+          # The exact addresses the page asks for. BOOT_JS (in main.py) adds theme.js
+          # and private-tools.js with a fingerprint such as theme.js?v=1a2b3c4d5e.
+          urls = []
+          for name in ["theme.js", "private-tools.js"]:
+              found = set(re.findall(r"'(" + re.escape(name) + r"\?v=[0-9a-f]{10})'", html))
+              digest = hashlib.sha256(Path("_site", name).read_bytes()).hexdigest()[:10]
+              if found != {f"{name}?v={digest}"}:
+                  print(f"::warning::Could not find the address BOOT_JS uses for {name}; no preload hints were added.")
+                  raise SystemExit(0)
+              urls += found
+          drafter = re.findall(r'<script src="(__drafter_assets/js/drafter\.pyodide\.js\?v=[^"<>]+)">', html)
+          if len(drafter) != 1 or html.count(head) != 1:
+              print("::warning::Drafter's page layout changed; no preload hints were added.")
+              raise SystemExit(0)
+          # Pyodide's own loader script sits at the end of the page, after the
+          # copy of main.py, so the browser would otherwise find it last.
+          pyodide = re.findall(r'<script src="(https://[^"<>]+/pyodide\.js)">', html)
+          urls = pyodide[:1] + drafter + urls
+
+          # No crossorigin attribute: the scripts are loaded without one, and the
+          # browser only reuses a preload if the two requests match.
+          hints = [f'<link rel="preload" href="{url}" as="script">' for url in urls]
+          index.write_text(html.replace(head, head + "\n    " + "\n    ".join(hints), 1), encoding="utf-8")
+          print("Added preload hints:", *hints, sep="\n  ")
+          PY
+
+      # The browser waits for every stylesheet in <head> before it shows
+      # anything. Two of Drafter's stylesheets only style dialogs, error
+      # pages, the debug panel and code differences, none of which are on
+      # screen while the site starts, so let the page appear without them.
+      - name: Load Drafter's stylesheets without waiting
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -euo pipefail
+          "$DIAGNOSTIC_VENV/bin/python" - <<'PY'
+          import re
+          from pathlib import Path
+
+          index = Path("_site/index.html")
+          html = index.read_text(encoding="utf-8")
+          head = html[:html.find("</head>")]
+
+          # Only safe while the loading screen gets its look from the <style> block
+          # written into the page itself.
+          if not re.search(r"<style>\s*#--drafter-initial-loading-white-screen\s*\{", head):
+              print("::warning::The loading screen is styled differently now; stylesheets were left as they are.")
+              raise SystemExit(0)
+
+          for name in ["drafter_deploy.css", "diff2html.min.css"]:
+              pattern = (r'<link type="text/css" rel="stylesheet" href="__drafter_assets/css/'
+                         + re.escape(name) + r'" class="drafter-precompiled-headers--[^"<>]*">')
+              tags = re.findall(pattern, head)
+              if len(tags) != 1 or html.count(tags[0]) != 1:
+                  print(f"::warning::Could not find the link to {name}; stylesheets were left as they are.")
+                  raise SystemExit(0)
+              tag = tags[0]
+              # media="print" makes the browser fetch the file without waiting for it;
+              # once it arrives, onload switches it on for the screen. The <noscript>
+              # copy covers browsers with JavaScript turned off. The class stays, so
+              # Drafter still finds and replaces the link when the site starts.
+              quick = tag[:-1] + ' media="print" onload="this.media=\'all\'">'
+              html = html.replace(tag, quick + "<noscript>" + tag + "</noscript>", 1)
+              head = html[:html.find("</head>")]
+
+          index.write_text(html, encoding="utf-8")
+          print("Drafter's stylesheets no longer delay the first paint.")
+          PY
+
+      # The page carries a full copy of main.py, which the browser runs. The
+      # visitor's browser never runs the tests (see the end of main.py), and
+      # it ignores comments and docstrings, so leave those out of the copy.
+      # Python's own ast module reads and rewrites the code, so the result
+      # is still exactly the same program. main.py itself is not changed.
+      # One side effect: line numbers in an error shown in the browser refer
+      # to this shorter copy, not to main.py. (The tests above run the real
+      # main.py, so their line numbers are unaffected.)
+      - name: Shrink the copy of main.py in the page
+        continue-on-error: true
+        shell: bash
+        env:
+          MAIN_FILE: ${{ steps.main.outputs.main_file }}
+        run: |
+          set -euo pipefail
+          "$DIAGNOSTIC_VENV/bin/python" - <<'PY'
+          import ast
+          import os
+          import re
+          from pathlib import Path
+
+          index = Path("_site/index.html")
+          html = index.read_text(encoding="utf-8")
+          source = Path(os.environ["MAIN_FILE"]).read_text(encoding="utf-8")
+
+          # Drafter copies main.py into the page unchanged, between these two tags.
+          # If that is no longer true, leave the page alone.
+          opening = '<script type="text/python" id="user-code">'
+          closing = "</script>"
+          if html.count(opening + source + closing) != 1:
+              print("::warning::The page does not contain main.py as expected; it was not shrunk.")
+              raise SystemExit(0)
+
+          tree = ast.parse(source)
+          TESTS = {"run_bakery_tests", "run_new_page_tests"}
+
+          def is_test_call(node):
+              # Matches:  if sys.platform != "emscripten":
+              #               run_bakery_tests()
+              return isinstance(node, ast.If) and ast.unparse(node) == (
+                  "if sys.platform != 'emscripten':\n    run_bakery_tests()")
+
+          def is_bakery_import(node):
+              return (isinstance(node, ast.ImportFrom) and node.module == "bakery"
+                      and [alias.name for alias in node.names] == ["assert_equal"])
+
+          # 1. Remove the test functions and the line that runs them.
+          tree.body = [node for node in tree.body
+                       if not (isinstance(node, ast.FunctionDef) and node.name in TESTS)
+                       and not is_test_call(node)]
+          names = {node.id for node in ast.walk(tree) if isinstance(node, ast.Name)}
+          if names & TESTS:
+              print("::warning::Something else still uses the test functions; main.py was not shrunk.")
+              raise SystemExit(0)
+
+          # 2. Without the tests, assert_equal is usually unused, so stop importing it.
+          if "assert_equal" not in names:
+              tree.body = [node for node in tree.body if not is_bakery_import(node)]
+
+          # 3. Remove docstrings (documentation strings), which the program never reads.
+          for node in ast.walk(tree):
+              if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+                  body = node.body
+                  if body and isinstance(body[0], ast.Expr) and isinstance(body[0].value, ast.Constant) \
+                          and isinstance(body[0].value.value, str):
+                      node.body = body[1:] or [ast.Pass()]
+
+          # 4. Write the code back out. ast.unparse also drops comments and blank lines.
+          shrunk = ast.unparse(ast.fix_missing_locations(tree)) + "\n"
+
+          # Safety checks: the new code must compile, mean exactly the same as the
+          # edited tree, and must not contain text that would end the <script> tag early.
+          compile(shrunk, os.environ["MAIN_FILE"], "exec")
+          if ast.dump(ast.parse(shrunk)) != ast.dump(tree):
+              print("::warning::The shrunk code changed meaning; main.py was not shrunk.")
+              raise SystemExit(0)
+          if re.search(r"</script", shrunk, re.IGNORECASE) or (
+                  "<!--" in shrunk and re.search(r"<script", shrunk, re.IGNORECASE)):
+              print("::warning::The shrunk code contains a script tag; main.py was not shrunk.")
+              raise SystemExit(0)
+
+          html = html.replace(opening + source + closing, opening + shrunk + closing, 1)
+          index.write_text(html, encoding="utf-8")
+          print(f"Shrank the main.py copy in index.html from {len(source):,} to {len(shrunk):,} characters.")
+          PY
+
+      # The steps above may rewrite index.html and are allowed to fail, so
+      # check the home page again before anything is published.
+      - name: Re-verify the home page
+        shell: bash
+        run: bash "$RUNNER_TEMP/verify-index.sh"
+
       - name: Run tests and output code coverage
         id: coverage
         shell: bash
@@ -397,16 +702,26 @@ jobs:
           # ignores it, the timeout fails this step instead of hanging the job.
           timeout 300 "$DIAGNOSTIC_VENV/bin/python" -m coverage run "$MAIN_FILE" \
              2>&1 | tee _site/dashboard/coverage.txt
-          
+
           "$DIAGNOSTIC_VENV/bin/python" -m coverage html \
              -d _site/dashboard/coverage \
              2>&1 | tee -a _site/dashboard/coverage.txt
+
+          # As in the build step: a failed assert_equal only prints a line, so
+          # look for one (after the report is written, so it can be checked).
+          FAILURE_LINE='^FAILURE( |,|:|$)'
+          if grep -Eq "$FAILURE_LINE" _site/dashboard/coverage.txt; then
+            grep -E -A3 "$FAILURE_LINE" _site/dashboard/coverage.txt | head -60
+            echo "::error::Assertions failed while measuring coverage (details above)"
+            exit 1
+          fi
+
       - name: Run linter
         id: lint
         continue-on-error: true
         shell: bash
         run: |
-          set -o pipefail
+          set -euo pipefail
           mkdir -p _site/dashboard
 
           shopt -s nullglob
@@ -432,7 +747,7 @@ jobs:
         env:
           DRAFTER_SKIP: "true"
         run: |
-          set -o pipefail
+          set -euo pipefail
 
           MAIN_FILE="${{ steps.main.outputs.main_file }}"
           MYPY_CONFIG="mypy.ini"
@@ -467,7 +782,7 @@ jobs:
         env:
           DRAFTER_SKIP: "true"
         run: |
-          set -o pipefail
+          set -euo pipefail
           MAIN_FILE="${{ steps.main.outputs.main_file }}"
           mkdir -p _site/dashboard/analysis
           timeout 120 "$DIAGNOSTIC_VENV/bin/analyze_drafter_site" "$MAIN_FILE" \
@@ -478,12 +793,14 @@ jobs:
       - name: Record commit history
         shell: bash
         run: |
+          set -euo pipefail
           # Only the deployed branch: --all would also publish unmerged branches.
           git log --oneline --decorate --graph -n 50 > _site/dashboard/commits.txt
 
       - name: Create deployment dashboard
         shell: bash
         run: |
+          set -euo pipefail
           "$DIAGNOSTIC_VENV/bin/python" - <<'PY'
           from html import escape
           from pathlib import Path

@@ -11,10 +11,36 @@
   window.cyberCompassPrivateTools = true;
 
   const TIMEOUT_MS = 15000;
-  // The check running for each tool ('password' or 'email'), as an
-  // AbortController. Kept here rather than on the button, because Drafter
-  // draws a fresh, idle button every time the page is shown again.
+  // The check running for each tool ('password' or 'email'), as
+  // {controller, button, output}: the AbortController that can cancel it,
+  // the button that started it and the box its result goes in. Kept here rather than on the button, because
+  // Drafter draws a fresh, idle button every time the page is shown again.
   const running = new Map();
+  // Matches one line of the Pwned Passwords answer: the rest of a hash
+  // (35 hex digits), a colon, and how many times it was seen.
+  const HASH_ROW = /^([A-F0-9]{35}):(\d+)$/i;
+
+  // Cancels one tool's check. It is forgotten straight away, so a new check
+  // can start without waiting for the cancelled one to finish.
+  const stop = mode => {
+    const entry = running.get(mode);
+    if (!entry) return;
+    running.delete(mode);
+    entry.controller.abort();
+    // The cancelled check will not write again, so don't leave its result box
+    // saying "Checking…" if that box is still on the page.
+    if (entry.output.isConnected && entry.output.dataset.state === 'checking') {
+      delete entry.output.dataset.state;
+      entry.output.textContent = '';
+    }
+  };
+  // Cancels checks whose button or result box is no longer on the page,
+  // because Drafter redrew that part of it.
+  const stopDetached = () => {
+    for (const [mode, entry] of [...running]) {
+      if (!entry.button.isConnected || !entry.output.isConnected) stop(mode);
+    }
+  };
 
   // A busy button is marked aria-disabled instead of disabled: disabling the
   // focused button would drop keyboard focus back to the top of the page.
@@ -23,10 +49,12 @@
     else button.removeAttribute('aria-disabled');
   };
 
-  // Points the user at a field that needs attention.
+  // Points the user at a field that needs attention (if the field exists).
   const flag = (field, output, message) => {
-    field.setAttribute('aria-invalid', 'true');
-    field.focus();
+    if (field) {
+      field.setAttribute('aria-invalid', 'true');
+      field.focus();
+    }
     output.dataset.state = 'warning';
     output.textContent = message;
   };
@@ -39,30 +67,40 @@
     event.preventDefault();
     event.stopImmediatePropagation();
     if (event.repeat) return;
-    const button = event.target.closest('.private-tools').querySelector('[data-private]');
+    const section = event.target.closest('.private-tools');
+    const button = section && section.querySelector('[data-private]');
     if (button) button.click();
   }, true);
 
   document.addEventListener('click', async (event) => {
     const button = event.target instanceof Element ? event.target.closest('[data-private]') : null;
     if (!button) return;
+    const mode = button.dataset.private;
+    // Only these two tools exist; leave any other button alone.
+    if (mode !== 'password' && mode !== 'email') return;
     event.preventDefault();
     event.stopImmediatePropagation();
-    const mode = button.dataset.private;
-    // One check per tool at a time, even if the page was redrawn meanwhile:
-    // a second email check would only use up the free hourly limit.
+    // A check whose button Drafter has since redrawn away is cancelled, so the
+    // new button works at once. Otherwise only one check per tool runs at a
+    // time: a second email check would only use up the free hourly limit.
+    stopDetached();
     if (running.has(mode)) return;
     const section = button.closest('.private-tools');
-    const output = section.querySelector('.private-result');
-    const input = section.querySelector(mode === 'password' ? '#private-password' : '#private-email');
-    if (!input.value || !input.checkValidity()) {
+    const output = section && section.querySelector('.private-result');
+    const input = section && section.querySelector(mode === 'password' ? '#private-password' : '#private-email');
+    if (!output || !input) return;
+    // Spaces around an email address are ignored, so an address of only
+    // spaces counts as empty and is never looked up. This is the only copy
+    // of the secret, so clearing it below really drops it.
+    let secret = mode === 'email' ? input.value.trim() : input.value;
+    if (!secret || !input.checkValidity()) {
       flag(input, output, 'Enter a valid ' + (mode === 'password' ? 'password sample.' : 'email address.'));
       return;
     }
     input.removeAttribute('aria-invalid');
     if (mode === 'email') {
       const consent = section.querySelector('#private-consent');
-      if (!consent.checked) {
+      if (!consent || !consent.checked) {
         flag(consent, output, 'Please confirm permission and consent before checking.');
         return;
       }
@@ -74,23 +112,31 @@
       output.textContent = 'This browser cannot run the check securely here. Nothing was sent.';
       return;
     }
-    let secret = input.value;
     // The password is cleared straight away. The email stays until the lookup
     // succeeds, so a rate limit or network error doesn't force retyping it.
     if (mode === 'password') input.value = '';
     let guidance = '';
-    // Cancelled after TIMEOUT_MS, or as soon as Drafter shows another page
-    // (see below), so a late answer never lands on a page that is gone.
+    // Cancelled after TIMEOUT_MS, or as soon as Drafter shows another page or
+    // redraws this tool (see below), so a late answer never lands on a page
+    // that is gone.
     const controller = new AbortController();
     let timedOut = false;
     const timer = setTimeout(() => { timedOut = true; controller.abort(); }, TIMEOUT_MS);
     const request = {
       cache: 'no-store', credentials: 'omit', referrerPolicy: 'no-referrer', signal: controller.signal
     };
-    running.set(mode, controller);
+    const entry = { controller, button, output };
+    running.set(mode, entry);
     setBusy(button, true);
-    output.dataset.state = 'checking';
-    output.textContent = 'Checking…';
+    // Writes the result, unless Drafter has redrawn the tool meanwhile and
+    // this output is no longer on the page, or the check was cancelled (a step
+    // already under way, such as hashing, can still finish after that).
+    const show = (kind, text) => {
+      if (!output.isConnected || (controller.signal.aborted && !timedOut)) return;
+      output.dataset.state = kind;
+      output.textContent = text;
+    };
+    show('checking', 'Checking…');
     try {
       if (mode === 'password') {
         const length = Array.from(secret).length;
@@ -103,23 +149,25 @@
         const digest = await crypto.subtle.digest('SHA-1', bytes);
         bytes.fill(0);
         const hash = Array.from(new Uint8Array(digest), b => b.toString(16).padStart(2, '0')).join('').toUpperCase();
-        output.textContent = guidance + '\nChecking known exposure…';
+        show('checking', guidance + '\nChecking known exposure…');
         const response = await fetch('https://api.pwnedpasswords.com/range/' + hash.slice(0, 5), {
           ...request, headers: {'Add-Padding': 'true'}
         });
         if (!response.ok) throw new Error('service');
         const text = await response.text();
-        const rows = text.trim().split(/\r?\n/);
-        if (!rows.length || rows.some(row => !/^[A-F0-9]{35}:\d+$/i.test(row))) throw new Error('format');
+        // One pass over the lines: each must look like a hash line, or the
+        // whole answer is rejected; the line for this hash gives the count.
+        // (An empty answer is one empty line, which is rejected too.)
+        const target = hash.slice(5);
         let count = 0;
-        for (const row of rows) {
-          const [suffix, occurrences] = row.split(':');
-          if (suffix.toUpperCase() === hash.slice(5)) count = Number(occurrences);
+        for (const row of text.trim().split(/\r?\n/)) {
+          const match = HASH_ROW.exec(row);
+          if (!match) throw new Error('format');
+          if (match[1].toUpperCase() === target) count = Number(match[2]);
         }
-        output.dataset.state = count > 0 ? 'exposed' : 'clear';
-        output.textContent = guidance + '\n' + (count > 0
+        show(count > 0 ? 'exposed' : 'clear', guidance + '\n' + (count > 0
           ? 'Exposed: found ' + count.toLocaleString() + ' times in HIBP. Do not use it; change it wherever reused.'
-          : 'No match in HIBP Pwned Passwords. This does not prove the password is safe.');
+          : 'No match in HIBP Pwned Passwords. This does not prove the password is safe.'));
       } else {
         const endpoint = 'https://api.xposedornot.com/v1/check-email/' + encodeURIComponent(secret.trim());
         secret = '';
@@ -137,11 +185,10 @@
           if (error.name !== 'TypeError' || !navigator.onLine) throw error;
         }
         if (!response || response.status === 429) {
-          output.dataset.state = 'warning';
-          output.textContent = 'XposedOrNot could not be reached, so nothing was found or ruled out. ' +
+          show('warning', 'XposedOrNot could not be reached, so nothing was found or ruled out. ' +
             'The usual cause is its free limit of 25 checks an hour (100 a day) for your network; ' +
             'if so, try again in an hour. A privacy extension or network filter that blocks ' +
-            'api.xposedornot.com causes the same message.';
+            'api.xposedornot.com causes the same message.');
           return;
         }
         // A clean address comes back as {"Error": "Not found"}, with status 200 or 404.
@@ -152,40 +199,43 @@
         if (data && (response.ok || response.status === 404) &&
             (data.Error === 'Not found' || data.error === 'Not found')) {
           input.value = '';
-          output.dataset.state = 'clear';
-          output.textContent = 'No match reported by XposedOrNot. Its coverage is incomplete; this is not proof of safety.';
+          show('clear', 'No match reported by XposedOrNot. Its coverage is incomplete; this is not proof of safety.');
           return;
         }
         if (!response.ok || !data || !Array.isArray(data.breaches)) throw new Error('service');
         const names = data.breaches.flat();
         if (!names.every(name => typeof name === 'string')) throw new Error('format');
         input.value = '';
-        output.dataset.state = names.length ? 'exposed' : 'clear';
-        output.textContent = names.length
+        show(names.length ? 'exposed' : 'clear', names.length
           ? 'XposedOrNot reports exposure in: ' + names.join(', ') +
             '. Change affected or reused passwords, enable MFA, and review account activity.'
-          : 'No match reported by XposedOrNot. This does not prove the account is safe.';
+          : 'No match reported by XposedOrNot. This does not prove the account is safe.');
       }
     } catch (_) {
-      // Cancelled because the user moved to another page: nobody is looking.
+      // Cancelled because Drafter showed another page or redrew this tool:
+      // nobody is looking.
       if (controller.signal.aborted && !timedOut) return;
-      output.dataset.state = 'error';
-      output.textContent = (guidance ? guidance + '\n' : '') +
-        'The breach lookup could not finish. No conclusion about exposure can be drawn. Try later.';
+      show('error', (guidance ? guidance + '\n' : '') +
+        'The breach lookup could not finish. No conclusion about exposure can be drawn. Try later.');
     } finally {
       secret = '';
       clearTimeout(timer);
-      running.delete(mode);
-      setBusy(button, false);
+      // Only forget this check: if it was cancelled, a newer one may be
+      // running, and it may be using this same button.
+      if (running.get(mode) === entry) running.delete(mode);
+      if (!running.has(mode) || running.get(mode).button !== button) setBusy(button, false);
     }
   }, true);
 
-  // Cancel running checks when Drafter replaces the page or the document unloads.
+  // Cancel running checks when Drafter replaces the page or the document
+  // unloads. When Drafter redraws only part of the page, cancel just the
+  // checks whose button was part of what it replaced.
   const cancel = () => {
-    for (const controller of running.values()) controller.abort();
+    for (const mode of [...running.keys()]) stop(mode);
   };
   window.addEventListener('drafter-page-loaded', event => {
     if (!event.detail || !event.detail.fragment) cancel();
+    else stopDetached();
   });
 
   // Clear visible private fields when navigating away or unloading the document.
@@ -196,8 +246,16 @@
     if (event.target.closest('[data-private], .theme-menu')) return;
     if (event.target.closest('a, button')) clear();
   }, true);
+  // The browser may keep this page in its back/forward cache and show it
+  // again on Back. A cancelled check never writes its result, so empty any
+  // "Checking…" message and free the buttons, or they would look stuck.
   window.addEventListener('pagehide', () => {
     cancel();
     clear();
+    document.querySelectorAll('.private-result[data-state="checking"]').forEach(output => {
+      output.textContent = '';
+      output.removeAttribute('data-state');
+    });
+    document.querySelectorAll('[data-private][aria-disabled]').forEach(button => setBusy(button, false));
   });
 })();

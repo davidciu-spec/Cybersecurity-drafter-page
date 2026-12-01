@@ -3,6 +3,7 @@ import os
 import random
 import sys
 from dataclasses import dataclass
+from pathlib import Path
 from bakery import assert_equal
 from drafter import *
 
@@ -595,6 +596,11 @@ def initial_state() -> State:
     ], 0, 0, [], "", [], False, 0, 0, "", shuffled_order(), [], "")
 
 
+# Every position in MESSAGES once, in order. Worked out once here, because a
+# saved round's order is checked against it on every Spot the Phish page.
+MESSAGE_POSITIONS = list(range(len(MESSAGES)))
+
+
 def shuffled_order() -> list[int]:
     """
     Creates a random order for the Spot the Phish messages
@@ -603,24 +609,30 @@ def shuffled_order() -> list[int]:
     returns:
         list[int] - every position in MESSAGES exactly once, in a random order
     """
-    order = list(range(len(MESSAGES)))
+    order = list(MESSAGE_POSITIONS)
     random.shuffle(order)
     return order
 
 
-def ensure_phish_order(state: State) -> None:
+def ensure_phish_order(state: State) -> bool:
     """
-    Starts a fresh Spot the Phish round if the saved message order is not a full shuffle
+    Starts a fresh Spot the Phish round if the saved message order is not a full
+    shuffle, or the saved position is outside the round (a negative position
+    would count back from the end of the order instead of failing; the
+    position just past the last message is the finished round, so it is kept)
     args:
         state (State) - the current session state to check and repair
     returns:
-        None
+        bool - True if a fresh round was started, False if the saved round was fine
     """
-    if sorted(state.phish_order) != list(range(len(MESSAGES))):
-        state.phish_order = shuffled_order()
-        state.phish_position = 0
-        state.phish_score = 0
-        state.phish_guess = ""
+    if (0 <= state.phish_position <= len(MESSAGES)
+            and sorted(state.phish_order) == MESSAGE_POSITIONS):
+        return False
+    state.phish_order = shuffled_order()
+    state.phish_position = 0
+    state.phish_score = 0
+    state.phish_guess = ""
+    return True
 
 
 def current_message(state: State) -> SampleMessage:
@@ -720,6 +732,11 @@ def index(state: State) -> Page:
     return page
 
 
+# Fingerprints already worked out, by file name, so each file is read and
+# hashed only once however many pages are drawn.
+ASSET_VERSIONS: dict[str, str] = {}
+
+
 def asset_version(filename: str) -> str:
     """
     Creates a short fingerprint of a file next to this program, which changes
@@ -734,12 +751,19 @@ def asset_version(filename: str) -> str:
     # this program, so there is nothing to read.
     if sys.platform == "emscripten":
         return ""
+    if filename in ASSET_VERSIONS:
+        return ASSET_VERSIONS[filename]
+    # Path.read_bytes is used instead of open(): "from drafter import *"
+    # replaces open() with Drafter's own version, which can raise ValueError
+    # when this file is imported instead of run.
     try:
         folder = os.path.dirname(os.path.abspath(__file__))
-        with open(os.path.join(folder, filename), "rb") as file:
-            return hashlib.sha256(file.read()).hexdigest()[:10]
-    except (NameError, OSError):
+        version = hashlib.sha256(Path(folder, filename).read_bytes()).hexdigest()[:10]
+    except (NameError, OSError, ValueError):
+        # Not remembered, so a file that appears later is still found
         return ""
+    ASSET_VERSIONS[filename] = version
+    return version
 
 
 def asset_url(filename: str) -> str:
@@ -775,6 +799,8 @@ def asset_url(filename: str) -> str:
 #    On the local server the address gets the current time instead, because
 #    the server works out the fingerprints only once, when it starts, so an
 #    edited file would otherwise keep its old address until a restart.
+# 4. Counts the whole pages Drafter draws, starting before the first one, for
+#    theme.js (see focusHeading there), which loads later and can miss it.
 # It runs once per page load. Drafter's page swap runs scripts in the new
 # page, so showing the home page again would otherwise add the tags again
 # and reset a theme the browser could not save. Both scripts also handle
@@ -785,6 +811,10 @@ BOOT_JS = """
 (() => {
   if (window.cyberCompassBoot) return;
   window.cyberCompassBoot = true;
+  window.cyberCompassDraws = 0;
+  window.addEventListener('drafter-page-loaded', event => {
+    if (!event.detail || !event.detail.fragment) window.cyberCompassDraws++;
+  });
   if (!document.querySelector('meta[name="darkreader-lock"]')) {
     const lock = document.createElement('meta');
     lock.name = 'darkreader-lock';
@@ -1148,8 +1178,11 @@ def score_band(score: int, total: int) -> str:
         score (int) - the score, from 0 to total
         total (int) - the highest possible score
     returns:
-        str - "score-high" for 80% or more, "score-mid" for 50% or more, otherwise "score-low"
+        str - "score-high" for 80% or more, "score-mid" for 50% or more, otherwise
+              (or when there is nothing to score) "score-low"
     """
+    if total <= 0:
+        return "score-low"
     if score * 5 >= total * 4:
         return "score-high"
     if score * 2 >= total:
@@ -1241,9 +1274,13 @@ def check_phish(state: State, guess: str = "") -> Page:
         state (State) - the current session state to update
         guess (str) - the user's answer: "Phishing" or "Legitimate" ("" when the page was reloaded)
     returns:
-        Page - the current message with feedback, or the unchanged page if the answer is invalid
+        Page - the current message with feedback, the unchanged page if the answer is
+               invalid, or a fresh round's first message if the saved round was broken
     """
-    ensure_phish_order(state)
+    # A broken saved round is replaced with a fresh one. The guess was about a
+    # message that is no longer shown, so it is not scored.
+    if ensure_phish_order(state):
+        return phish_spotter(state)
     if guess in PHISH_CHOICES and state.phish_position < len(MESSAGES) and not state.phish_guess:
         state.phish_guess = guess
         if (guess == PHISH_CHOICES[0]) == current_message(state).is_phish:
@@ -1258,9 +1295,14 @@ def next_phish(state: State) -> Page:
     args:
         state (State) - the current session state to update
     returns:
-        Page - the next message, or the summary after the last one
+        Page - the next message, the summary after the last one, or a fresh
+               round's first message if the saved round was broken
     """
-    if state.phish_guess:
+    # A broken saved round is replaced with a fresh one before anything moves
+    if ensure_phish_order(state):
+        return phish_spotter(state)
+    # Only an answered message that is still in the round can be moved past
+    if state.phish_guess and state.phish_position < len(MESSAGES):
         state.phish_position += 1
         state.phish_guess = ""
     return phish_spotter(state)
@@ -1407,7 +1449,7 @@ def breach_plan(state: State, password: bool = False, email: bool = False, finan
     returns:
         Page - the breach page with the matching steps, or a message if nothing was ticked
     """
-    if not submitted:
+    if submitted != "yes":
         return breach_steps(state)
     choices = [password, email, financial, identity]
     state.exposures = []
@@ -1568,16 +1610,25 @@ def run_bakery_tests() -> None:
     assert_equal(asset_version("no-such-file.js"), "")
     assert_equal("'theme.js?v=" + asset_version("theme.js") + "'" in BOOT_SCRIPT, True)
     assert_equal("'private-tools.js?v=" + asset_version("private-tools.js") + "'" in BOOT_SCRIPT, True)
+    # Each fingerprint is worked out once and remembered; a missing file is not remembered
+    assert_equal(ASSET_VERSIONS["theme.js"], asset_version("theme.js"))
+    assert_equal("no-such-file.js" in ASSET_VERSIONS, False)
+    # A remembered fingerprint is returned without reading the file again, so a
+    # made-up entry for a missing file comes straight back. It is removed afterwards.
+    ASSET_VERSIONS["remembered.js"] = "0123456789"
+    assert_equal(asset_version("remembered.js"), "0123456789")
+    del ASSET_VERSIONS["remembered.js"]
+    # BOOT_JS counts Drafter's page draws for theme.js, starting before the first one
+    assert_equal("window.cyberCompassDraws++" in BOOT_SCRIPT, True)
     # Drafter puts this file inside a <script> tag, so a full closing script tag
     # anywhere in it would cut the site's code short in the browser
     # "<" "!--" is just as harmful: after it, a later closing tag no longer ends the script.
-    with open(__file__, encoding="utf-8") as source:
-        code = source.read().lower()
+    # Path.read_text, like asset_version, avoids Drafter's replacement open()
+    code = Path(__file__).read_text(encoding="utf-8").lower()
     assert_equal(("<" + "/script") in code, False)
     assert_equal(("<" + "!--") in code, False)
     # BOOT_SCRIPT applies themes before theme.js loads, so both must know the same themes
-    with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "theme.js"), encoding="utf-8") as source:
-        theme_code = source.read()
+    theme_code = Path(os.path.dirname(os.path.abspath(__file__)), "theme.js").read_text(encoding="utf-8")
     theme_ids = []
     for line in theme_code.splitlines():
         if line.strip().startswith("{ id: '"):
@@ -1594,6 +1645,9 @@ def run_bakery_tests() -> None:
     assert_equal(score_band(15, 20), "score-mid")
     assert_equal(score_band(16, 20), "score-high")
     assert_equal(score_band(20, 20), "score-high")
+    # With nothing to score, 0 of 0 is not a top score
+    assert_equal(score_band(0, 0), "score-low")
+    assert_equal(score_band(3, -1), "score-low")
     assert_equal("private-consent" in str(email_content()), True)
     assert_equal("Cyber Compass" in str(index(state).content), True)
     assert_equal("private-password" in str(password_tools(state).content), True)
@@ -1730,10 +1784,13 @@ def run_new_page_tests() -> None:
     # The answer key: which practice messages are phishing
     assert_equal([position for position, message in enumerate(MESSAGES) if message.is_phish],
                  [0, 2, 4, 5, 6, 8, 10, 12, 13, 14, 15, 16, 17, 18, 19, 20])
-    # Reloading after an answer sends no guess: show the message, score nothing
+    # Reloading after an answer sends no guess: show the answer again, score nothing more
     reloaded = initial_state()
-    assert_equal(check_phish(reloaded).state.phish_guess, "")
-    assert_equal(reloaded.phish_score, 0)
+    check_phish(reloaded, "Phishing")
+    answered_score = reloaded.phish_score
+    assert_equal(check_phish(reloaded).state.phish_guess, "Phishing")
+    assert_equal(reloaded.phish_score, answered_score)
+    assert_equal(reloaded.phish_position, 0)
     # Every round shows each message exactly once, in a random order
     assert_equal(sorted(state.phish_order), list(range(30)))
     assert_equal(sorted(shuffled_order()), list(range(30)))
@@ -1794,6 +1851,21 @@ def run_new_page_tests() -> None:
     assert_equal("panel score-card score-high" in str(summary.content), True)
     assert_equal("Red flags to remember" in str(summary.content), True)
     assert_equal("Link('Phishing', 'phish_spotter', classes='active')" in str(summary.content), True)
+    # A broken saved round is replaced with a fresh one before moving on
+    stale = initial_state()
+    stale.phish_position = -1
+    stale.phish_guess = "Phishing"
+    stale.phish_score = 5
+    next_phish(stale)
+    assert_equal(stale.phish_position, 0)
+    assert_equal(stale.phish_guess, "")
+    assert_equal(stale.phish_score, 0)
+    # Past the last message, moving on shows the summary and counts no further
+    finished = initial_state()
+    finished.phish_position = len(MESSAGES)
+    finished.phish_guess = "Phishing"
+    assert_equal("spotted correctly" in str(next_phish(finished).content), True)
+    assert_equal(finished.phish_position, len(MESSAGES))
     assert_equal("Red flags to remember" in str(check_phish(state, "Phishing").content), True)
     assert_equal(state.phish_score, 29)
     restarted = restart_phish(state)
@@ -1801,10 +1873,30 @@ def run_new_page_tests() -> None:
                  [0, 0, ""])
     assert_equal("Message 1 of 30" in str(restarted.content), True)
     assert_equal(sorted(restarted.state.phish_order), list(range(30)))
-    # A broken order is repaired before an answer is scored, instead of crashing
+    # A broken order is repaired instead of crashing. The answer is not scored,
+    # because it was about a message from the broken round, not the new one.
     restarted.state.phish_order = []
-    assert_equal(check_phish(restarted.state, "Phishing").state.phish_position, 0)
-    assert_equal(sorted(restarted.state.phish_order), list(range(30)))
+    repaired = check_phish(restarted.state, "Phishing").state
+    assert_equal([repaired.phish_position, repaired.phish_score, repaired.phish_guess], [0, 0, ""])
+    assert_equal(sorted(repaired.phish_order), list(range(30)))
+    assert_equal("check_phish" in str(phish_spotter(repaired).content), True)
+    # A negative position also starts a fresh round, instead of showing a message from the end
+    negative = initial_state()
+    negative.phish_position = -1
+    negative.phish_score = 3
+    assert_equal(ensure_phish_order(negative), True)
+    assert_equal([negative.phish_position, negative.phish_score], [0, 0])
+    assert_equal(ensure_phish_order(negative), False)
+    negative.phish_position = -2
+    assert_equal(check_phish(negative, "Legitimate").state.phish_guess, "")
+    assert_equal(negative.phish_position, 0)
+    # A finished round (just past the last message) is kept; a position beyond it is not
+    finished = initial_state()
+    finished.phish_position = len(MESSAGES)
+    assert_equal(ensure_phish_order(finished), False)
+    finished.phish_position = len(MESSAGES) + 1
+    assert_equal(ensure_phish_order(finished), True)
+    assert_equal(finished.phish_position, 0)
     # The summary button really ticks off the phishing habit
     ticked = complete_phishing(initial_state())
     assert_equal([tip.completed for tip in ticked.state.tips], [False, False, True, False, False, False])
@@ -1842,6 +1934,9 @@ def run_new_page_tests() -> None:
     reloaded = breach_plan(plan.state)
     assert_equal(reloaded.state.exposures, ["password", "identity"])
     assert_equal("Tick at least one" in str(reloaded.content), False)
+    # Only the button's own "yes" counts as sending the ticks
+    other = breach_plan(plan.state, False, False, False, False, "0")
+    assert_equal(other.state.exposures, ["password", "identity"])
     empty = breach_plan(state, False, False, False, False, "yes")
     assert_equal(empty.state.exposures, [])
     assert_equal("Tick at least one" in str(empty.content), True)
@@ -1900,10 +1995,21 @@ set_website_style("none")
 add_website_header('<meta name="darkreader-lock">')
 set_website_framed(False)
 hide_debug_information()
-add_website_css_file("style.css")
-# BOOT_JS loads these two scripts (see its comment for why); registering
-# them here keeps them part of the published site.
-add_website_file("theme.js", "private-tools.js")
+# Adds style.css to every page, and registers the two scripts BOOT_JS loads
+# (see its comment for why) so that the published site includes all three.
+# Both functions first check that each file exists. On a computer (the local
+# server or the deployment build) that is a quick look in this folder, but in
+# the visitor's browser it is a request to the web server for every file, and
+# the page waits for each answer while it is still loading. The computer that
+# ran this file has already checked them, and the list of files to publish is
+# only used by the build, so the browser just records the stylesheet. Drafter
+# still swaps the prerendered style.css link for its own copy when it starts,
+# but without asking the server first.
+if sys.platform == "emscripten":
+    get_main_server().reconfigure(additional_css_files="style.css")
+else:
+    add_website_css_file("style.css")
+    add_website_file("theme.js", "private-tools.js")
 # This inline code runs in the browser while the site is being built, just
 # before the first page is drawn, whatever page the visitor opened.
 # 1. BOOT_JS again, in case the prerendered home page (which runs it first)
@@ -1932,5 +2038,12 @@ add_website_js(BOOT_JS + """
 })();
 """)
 
-start_server(initial_state(), port=8001, host="127.0.0.1", open_browser=True)
+# load_packages_automatically=False: by default Drafter scans this file for
+# imports and installs any matching packages in the browser before the site
+# starts. Everything imported here is part of Python or Drafter, so the scan
+# would only slow down the first page load.
+# state_display=False: the debug panel is hidden (hide_debug_information
+# above), so there is no need to describe the whole state after every click.
+start_server(initial_state(), port=8001, host="127.0.0.1", open_browser=True,
+             load_packages_automatically=False, state_display=False)
 

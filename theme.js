@@ -185,7 +185,7 @@
     const index = options.indexOf(document.activeElement);
     const target = {
       ArrowDown: options[(index + 1) % options.length],
-      ArrowUp: options[(index - 1 + options.length) % options.length],
+      ArrowUp: options[index <= 0 ? options.length - 1 : index - 1],
       Home: options[0],
       End: options[options.length - 1],
     }[event.key];
@@ -196,21 +196,30 @@
       event.preventDefault();
       setOpen(false, true);
     } else if (event.key === 'Tab') {
-      setOpen(false, false);
+      // Focus goes back to the trigger first (no preventDefault), so the
+      // browser's Tab or Shift+Tab then moves on from the trigger, not from
+      // the top of the page as it would if the focused option just vanished.
+      setOpen(false, true);
     } else if (event.key === 'Enter' || event.key === ' ') {
-      // Stop Enter from reaching the surrounding Drafter form.
+      // Stop Enter and Space from reaching the surrounding Drafter form:
+      // preventDefault cancels the key's usual action, and stopPropagation
+      // keeps the key press from reaching listeners further up the page.
       event.preventDefault();
+      event.stopPropagation();
       if (index >= 0) options[index].click();
     }
   });
   document.addEventListener('pointerdown', event => {
     if (!popover.hidden && !menu.contains(event.target)) setOpen(false, false);
   });
-  system.addEventListener('change', () => {
+  const followDevice = () => {
     if (saved) return render();
     apply(true);
     render();
-  });
+  };
+  // Older Safari versions (before 14) only have the older addListener method.
+  if (system.addEventListener) system.addEventListener('change', followDevice);
+  else if (system.addListener) system.addListener(followDevice);
   window.addEventListener('storage', event => {
     if (event.key !== null && event.key !== KEY) return;
     saved = read();
@@ -231,9 +240,14 @@
   // disappears and keyboard focus falls back to the top of the document.
   // Move it to the new page's heading instead, so keyboard and screen reader
   // users land on the new content. The first page draw is left alone.
-  let shownPages = 0;
+  // This file loads after Drafter starts and can miss that first draw, so it
+  // reads the count that BOOT_JS in main.py keeps from the very start. Its
+  // own count is only a fallback for when BOOT_JS did not run.
+  let ownCount = 0;
   function focusHeading() {
-    if (shownPages++ === 0) return;
+    ownCount++;
+    const shown = typeof window.cyberCompassDraws === 'number' ? window.cyberCompassDraws : ownCount;
+    if (shown <= 1) return;
     const active = document.activeElement;
     if (active && active !== document.body && active.isConnected) return;
     const heading = document.querySelector('.page-head h1');
