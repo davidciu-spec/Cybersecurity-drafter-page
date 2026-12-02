@@ -665,10 +665,12 @@ def shell(state: State, title: str, content: list, lead: str = "",
     for name, target in [("Tools", "password_tools"), ("Phishing", "phish_spotter"),
                          ("Devices", "device_guide"), ("Checklist", "checklist"),
                          ("Quiz", "quiz"), ("About", "about")]:
+        # data_label becomes data-label, which style.css uses to reserve the
+        # width of the bold active label on every link
         if name == active:
-            links.append(Link(name, target, classes="active"))
+            links.append(Link(name, target, classes="active", data_label=name))
         else:
-            links.append(Link(name, target))
+            links.append(Link(name, target, data_label=name))
     heading = [Header(title)]
     if lead:
         heading.append(Div(lead, classes="lead"))
@@ -1654,10 +1656,10 @@ def run_bakery_tests() -> None:
     assert_equal("private-email" in str(password_tools(state).content), True)
     assert_equal("private-email" in str(email_tools(state).content), True)
     assert_equal("0 of 6" in str(checklist(state).content), True)
-    assert_equal("Link('Checklist', 'checklist', classes='active')" in str(checklist(state).content), True)
-    assert_equal("Link('Quiz', 'quiz', classes='active')" in str(quiz(state).content), True)
-    assert_equal("Link('Tools', 'password_tools', classes='active')" in str(email_tools(state).content), True)
-    assert_equal("Link('About', 'about', classes='active')" in str(about(state).content), True)
+    assert_equal("Link('Checklist', 'checklist', classes='active', data_label='Checklist')" in str(checklist(state).content), True)
+    assert_equal("Link('Quiz', 'quiz', classes='active', data_label='Quiz')" in str(quiz(state).content), True)
+    assert_equal("Link('Tools', 'password_tools', classes='active', data_label='Tools')" in str(email_tools(state).content), True)
+    assert_equal("Link('About', 'about', classes='active', data_label='About')" in str(about(state).content), True)
     assert_equal("Link('Cyber Compass', 'index', classes='brand')" in str(index(state).content), True)
     assert_equal("ProgressBar(0, 6" in str(checklist(state).content), True)
     assert_equal("Span('10', classes='q-number')" in str(quiz(state).content), True)
@@ -1709,7 +1711,7 @@ def run_bakery_tests() -> None:
         assert_equal("panel score-card " + band in str(scored.content), True)
         assert_equal({"score-high": "A solid foundation", "score-mid": "You have a start",
                       "score-low": "Start with your email account"}[band] in str(scored.content), True)
-        assert_equal("Link('Quiz', 'quiz', classes='active')" in str(scored.content), True)
+        assert_equal("Link('Quiz', 'quiz', classes='active', data_label='Quiz')" in str(scored.content), True)
         assert_equal(str(expected_score) + " / 20" in str(results(state).content), True)
     assert_equal(state.quiz_attempts, 3)
     invalid = score_quiz(state, *(["Yes"] * 9 + ["Choose an answer"]))
@@ -1723,7 +1725,7 @@ def run_bakery_tests() -> None:
     assert_equal("Please answer" in str(score_quiz(state).content), False)
     assert_equal("Get my action plan" in str(score_quiz(state).content), True)
     assert_equal("classes='panel alert'" in str(invalid.content), True)
-    assert_equal("Link('Quiz', 'quiz', classes='active')" in str(invalid.content), True)
+    assert_equal("Link('Quiz', 'quiz', classes='active', data_label='Quiz')" in str(invalid.content), True)
     assert_equal(state.quiz_attempts, 3)
     assert_equal(state.quiz_score, 0)
     assert_equal("Start with your email account" in str(results(state).content), True)
@@ -1770,8 +1772,8 @@ def run_new_page_tests() -> None:
     state = initial_state()
     assert_equal(str(index(state).content).count("classes='tile'"), 6)
     assert_equal("icon-mail" in str(index(state).content), True)
-    assert_equal("Link('Phishing', 'phish_spotter')" in str(index(state).content), True)
-    assert_equal("Link('Devices', 'device_guide')" in str(index(state).content), True)
+    assert_equal("Link('Phishing', 'phish_spotter', data_label='Phishing')" in str(index(state).content), True)
+    assert_equal("Link('Devices', 'device_guide', data_label='Devices')" in str(index(state).content), True)
     assert_equal("breach_steps" in str(password_tools(state).content), True)
     assert_equal("breach_steps" in str(email_tools(state).content), True)
     assert_equal(score_band(4, 6), "score-mid")
@@ -1808,7 +1810,7 @@ def run_new_page_tests() -> None:
     # Use the original order so the walkthrough below is predictable
     state.phish_order = list(range(30))
     first = phish_spotter(state)
-    assert_equal("Link('Phishing', 'phish_spotter', classes='active')" in str(first.content), True)
+    assert_equal("Link('Phishing', 'phish_spotter', classes='active', data_label='Phishing')" in str(first.content), True)
     assert_equal("Message 1 of 30" in str(first.content), True)
     assert_equal("swiftship-redelivery.net" in str(first.content), True)
     assert_equal("Link('swiftship" in str(first.content), False)
@@ -1850,7 +1852,7 @@ def run_new_page_tests() -> None:
     assert_equal("29 of 30 spotted correctly" in str(summary.content), True)
     assert_equal("panel score-card score-high" in str(summary.content), True)
     assert_equal("Red flags to remember" in str(summary.content), True)
-    assert_equal("Link('Phishing', 'phish_spotter', classes='active')" in str(summary.content), True)
+    assert_equal("Link('Phishing', 'phish_spotter', classes='active', data_label='Phishing')" in str(summary.content), True)
     # A broken saved round is replaced with a fresh one before moving on
     stale = initial_state()
     stale.phish_position = -1
@@ -1908,7 +1910,7 @@ def run_new_page_tests() -> None:
     assert_equal("30 practice messages" in str(index(fresh).content), True)
     # Breach steps: first steps always, extra sections for each ticked kind of data
     breach = breach_steps(state)
-    assert_equal("Link('Tools', 'password_tools', classes='active')" in str(breach.content), True)
+    assert_equal("Link('Tools', 'password_tools', classes='active', data_label='Tools')" in str(breach.content), True)
     assert_equal("Start here" in str(breach.content), True)
     assert_equal(str(breach.content).count("CheckBox("), 4)
     assert_equal("If a password was exposed" in str(breach.content), False)
@@ -1944,7 +1946,7 @@ def run_new_page_tests() -> None:
     assert_equal("If a password was exposed" in str(empty.content), False)
     # Device setup: a picker, then the steps and official guides for the chosen device
     devices = device_guide(state)
-    assert_equal("Link('Devices', 'device_guide', classes='active')" in str(devices.content), True)
+    assert_equal("Link('Devices', 'device_guide', classes='active', data_label='Devices')" in str(devices.content), True)
     assert_equal("SelectBox('platform', ['Choose a device'" in str(devices.content), True)
     assert_equal("Choose a device to see" in str(devices.content), True)
     for platform in PLATFORMS[1:]:

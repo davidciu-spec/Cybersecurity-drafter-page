@@ -580,6 +580,26 @@ a[href^="http"]::after {
   font-weight: 700;
 }
 
+/* Bold text is wider, so without this the active pill would grow and push the
+   links before it to the left. Each section link (main.py gives them a
+   data-label) holds a hidden, zero-height bold copy of its label, so every
+   pill is already as wide as its bold text and nothing moves between pages. */
+.navigation a[data-label] {
+  display: inline-flex;
+  flex-direction: column;
+  align-items: center;
+}
+
+.navigation a[data-label]::after {
+  content: attr(data-label);
+  height: 0;
+  overflow: hidden;
+  visibility: hidden;
+  font-weight: 700;
+  pointer-events: none;
+  user-select: none;
+}
+
 .navigation .brand {
   display: inline-flex;
   align-items: center;
